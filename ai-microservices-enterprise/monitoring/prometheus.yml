@@ -1,0 +1,34 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: api-gateway
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["api-gateway:8080"]
+
+  - job_name: recommendation-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["recommendation-service:8081"]
+
+  - job_name: fraud-detection-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["fraud-detection-service:8082"]
+
+  - job_name: product-catalog-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["product-catalog-service:8083"]
+
+  - job_name: search-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["search-service:8084"]
+
+  - job_name: inventory-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["inventory-service:8085"]

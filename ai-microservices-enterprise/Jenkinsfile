@@ -1,0 +1,269 @@
+// =============================================================================
+// Jenkinsfile — CI/CD Pipeline
+// Paper §4.3: "Automated CI/CD Pipeline Implementation"
+// Stages: Checkout → Build → Test → Security Scan → Docker → Deploy (Canary)
+// =============================================================================
+
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY   = 'registry.enterprise.ai'
+        IMAGE_PREFIX      = 'ai-microservices'
+        K8S_NAMESPACE     = 'ai-microservices'
+        SONAR_PROJECT_KEY = 'ai-microservices-enterprise'
+        COVERAGE_MINIMUM  = '70'
+    }
+
+    tools {
+        maven 'Maven-3.9'
+        jdk   'JDK-17'
+    }
+
+    stages {
+
+        // ------------------------------------------------------------------
+        stage('Checkout') {
+        // ------------------------------------------------------------------
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_COMMIT_SHORT}"
+                }
+                echo "Building commit ${env.GIT_COMMIT_SHORT} as image tag ${env.IMAGE_TAG}"
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Build') {
+        // ------------------------------------------------------------------
+            steps {
+                sh 'mvn clean compile -B -pl . --also-make'
+            }
+            post {
+                failure { echo 'Build failed — check compiler errors above.' }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Unit Tests') {
+        // ------------------------------------------------------------------
+            steps {
+                sh 'mvn test -B -pl recommendation-service,fraud-detection-service,product-catalog-service,search-service,inventory-service,api-gateway'
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                    jacoco(
+                        execPattern:      '**/target/jacoco.exec',
+                        classPattern:     '**/target/classes',
+                        sourcePattern:    '**/src/main/java',
+                        minimumLineCoverage: env.COVERAGE_MINIMUM
+                    )
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Package') {
+        // ------------------------------------------------------------------
+            steps {
+                sh 'mvn package -DskipTests -B'
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Security Scan — OWASP Dependency Check') {
+        // ------------------------------------------------------------------
+            steps {
+                sh '''
+                    mvn org.owasp:dependency-check-maven:check \
+                        -DfailBuildOnCVSS=7 \
+                        -DsuppressionFile=dependency-check-suppressions.xml \
+                        -B
+                '''
+            }
+            post {
+                always {
+                    dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Code Quality — SonarQube') {
+        // ------------------------------------------------------------------
+            steps {
+                withSonarQubeEnv('SonarQube') {
+                    sh '''
+                        mvn sonar:sonar \
+                            -Dsonar.projectKey=${SONAR_PROJECT_KEY} \
+                            -Dsonar.java.coveragePlugin=jacoco \
+                            -B
+                    '''
+                }
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Docker Build & Push') {
+        // ------------------------------------------------------------------
+            steps {
+                script {
+                    def services = [
+                        'api-gateway',
+                        'recommendation-service',
+                        'fraud-detection-service',
+                        'product-catalog-service',
+                        'search-service',
+                        'inventory-service'
+                    ]
+                    withCredentials([usernamePassword(
+                            credentialsId: 'docker-registry-credentials',
+                            usernameVariable: 'DOCKER_USER',
+                            passwordVariable: 'DOCKER_PASS')]) {
+
+                        sh "echo ${DOCKER_PASS} | docker login ${DOCKER_REGISTRY} -u ${DOCKER_USER} --password-stdin"
+
+                        services.each { svc ->
+                            def imageName = "${DOCKER_REGISTRY}/${IMAGE_PREFIX}/${svc}:${env.IMAGE_TAG}"
+                            def imageLatest = "${DOCKER_REGISTRY}/${IMAGE_PREFIX}/${svc}:latest"
+
+                            sh """
+                                docker build -t ${imageName} -t ${imageLatest} ./${svc}
+                                docker push ${imageName}
+                                docker push ${imageLatest}
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Deploy to Staging') {
+        // ------------------------------------------------------------------
+            steps {
+                withKubeConfig([credentialsId: 'k8s-staging-config']) {
+                    sh """
+                        kubectl set image deployment/recommendation-service \
+                            recommendation-service=${DOCKER_REGISTRY}/${IMAGE_PREFIX}/recommendation-service:${env.IMAGE_TAG} \
+                            -n ${K8S_NAMESPACE}-staging
+
+                        kubectl set image deployment/fraud-detection-service \
+                            fraud-detection-service=${DOCKER_REGISTRY}/${IMAGE_PREFIX}/fraud-detection-service:${env.IMAGE_TAG} \
+                            -n ${K8S_NAMESPACE}-staging
+
+                        kubectl rollout status deployment/recommendation-service -n ${K8S_NAMESPACE}-staging --timeout=120s
+                        kubectl rollout status deployment/fraud-detection-service -n ${K8S_NAMESPACE}-staging --timeout=120s
+                    """
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Integration Tests (Staging)') {
+        // ------------------------------------------------------------------
+            steps {
+                sh '''
+                    mvn verify -Pintegration-tests \
+                        -Dbase.url=http://staging.api-gateway.enterprise.ai \
+                        -B
+                '''
+            }
+            post {
+                always {
+                    junit '**/target/failsafe-reports/*.xml'
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        stage('Canary Deploy to Production') {
+        // ------------------------------------------------------------------
+            // Canary strategy: deploy to 20% of pods, monitor 5 min, then full rollout
+            when {
+                branch 'main'
+            }
+            steps {
+                input message: "Approve production canary deployment of ${env.IMAGE_TAG}?", ok: "Deploy"
+
+                withKubeConfig([credentialsId: 'k8s-prod-config']) {
+                    sh """
+                        # Scale down 1 pod for canary slot
+                        kubectl scale deployment/recommendation-service --replicas=4 -n ${K8S_NAMESPACE}
+
+                        # Deploy canary deployment (20% of traffic)
+                        kubectl apply -f k8s/canary/ -n ${K8S_NAMESPACE}
+
+                        # Monitor for 5 minutes — abort if error rate spikes
+                        sleep 300
+                    """
+
+                    script {
+                        def errorRate = sh(
+                            script: '''
+                                kubectl exec -n monitoring deployment/prometheus -- \
+                                    promtool query instant \
+                                    'rate(http_server_requests_seconds_count{status=~"5.."}[5m]) / rate(http_server_requests_seconds_count[5m])' \
+                                    2>/dev/null || echo "0"
+                            ''',
+                            returnStdout: true
+                        ).trim().toDouble()
+
+                        if (errorRate > 0.02) {
+                            sh "kubectl rollout undo deployment/recommendation-service -n ${K8S_NAMESPACE}"
+                            error("Canary aborted — error rate ${errorRate * 100}% exceeded 2% threshold")
+                        }
+                    }
+
+                    // Full rollout
+                    sh """
+                        kubectl set image deployment/recommendation-service \
+                            recommendation-service=${DOCKER_REGISTRY}/${IMAGE_PREFIX}/recommendation-service:${env.IMAGE_TAG} \
+                            -n ${K8S_NAMESPACE}
+                        kubectl set image deployment/fraud-detection-service \
+                            fraud-detection-service=${DOCKER_REGISTRY}/${IMAGE_PREFIX}/fraud-detection-service:${env.IMAGE_TAG} \
+                            -n ${K8S_NAMESPACE}
+                        kubectl set image deployment/api-gateway \
+                            api-gateway=${DOCKER_REGISTRY}/${IMAGE_PREFIX}/api-gateway:${env.IMAGE_TAG} \
+                            -n ${K8S_NAMESPACE}
+
+                        kubectl rollout status deployment/recommendation-service -n ${K8S_NAMESPACE} --timeout=180s
+                        kubectl rollout status deployment/fraud-detection-service -n ${K8S_NAMESPACE} --timeout=180s
+                        kubectl rollout status deployment/api-gateway -n ${K8S_NAMESPACE} --timeout=180s
+                    """
+                }
+            }
+            post {
+                failure {
+                    withKubeConfig([credentialsId: 'k8s-prod-config']) {
+                        sh "kubectl rollout undo deployment/recommendation-service -n ${K8S_NAMESPACE} || true"
+                        sh "kubectl rollout undo deployment/fraud-detection-service -n ${K8S_NAMESPACE} || true"
+                    }
+                    slackSend channel: '#alerts',
+                              color: 'danger',
+                              message: "Production deployment FAILED for build ${env.IMAGE_TAG}"
+                }
+                success {
+                    slackSend channel: '#deployments',
+                              color: 'good',
+                              message: "Production deployment SUCCEEDED for build ${env.IMAGE_TAG}"
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+    }
+}

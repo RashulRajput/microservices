@@ -1,0 +1,45 @@
+# Maven
+target/
+*.jar
+*.war
+*.ear
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+# IDE
+.idea/
+*.iml
+*.iws
+.eclipse/
+.settings/
+.classpath
+.project
+*.swp
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Secrets — never commit these
+.env
+*.pem
+*.key
+*.p12
+*.jks
+
+# Models — large binary files
+models/
+*.pt
+*.pb
+*.onnx
+
+# Build output
+dist/
+out/
